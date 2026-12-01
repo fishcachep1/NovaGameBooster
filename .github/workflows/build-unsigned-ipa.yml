@@ -20,7 +20,7 @@ jobs:
         run: |
           set -euo pipefail
           xcodebuild \
-            -project NovaGameBooster/NovaGameBooster.xcodeproj \
+            -project NovaGameBooster.xcodeproj
             -scheme NovaGameBooster \
             -configuration Release \
             -sdk iphoneos \
