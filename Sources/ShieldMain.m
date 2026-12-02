@@ -1,5 +1,5 @@
-// ShieldMain.m
-// Target: iOS 15–18, arm64, A12 Bionic (iPhone XS)
+// ShieldMain.m — FFVN Shield v3
+// Target: iOS 15–18, arm64, A12 Bionic (iPhone XS+)
 // Hook layer: fishhook PLT — zero .text modification
 // Constructor fires before ACE SDK init
 
@@ -45,8 +45,6 @@ static kern_return_t (*orig_vm_region_recurse_64)(
 // ─────────────────────────────────────────────────────────────────────────────
 // Block lists
 // ─────────────────────────────────────────────────────────────────────────────
-
-// ACE / Garena beacon domains — telemetry, không phải game socket
 static const char *kBlockedHosts[] = {
     "log.ff.garena.com",
     "safety.ff.garena.com",
@@ -66,7 +64,6 @@ static const char *kBlockedHosts[] = {
     NULL
 };
 
-// JB / tool paths ACE scan
 static const char *kJBPaths[] = {
     "/Applications/Cydia.app",
     "/Applications/Sileo.app",
@@ -96,9 +93,6 @@ static const char *kJBPaths[] = {
     NULL
 };
 
-// Dylib names ACE tìm trong image list
-// Framework của chúng ta được rename thành MetalPerformanceShadersGraph
-// nhưng vẫn ẩn thêm các string này phòng khi scan substring
 static const char *kHiddenLibSubstrings[] = {
     "Shield",
     "shield",
@@ -113,7 +107,6 @@ static const char *kHiddenLibSubstrings[] = {
 // ─────────────────────────────────────────────────────────────────────────────
 // Helpers
 // ─────────────────────────────────────────────────────────────────────────────
-
 static BOOL path_is_jb(const char *path) {
     if (!path) return NO;
     for (int i = 0; kJBPaths[i]; i++)
@@ -141,7 +134,7 @@ static BOOL image_should_hide(const char *name) {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Hook: ptrace — noop PT_DENY_ATTACH (request=31)
+// Hook: ptrace
 // ─────────────────────────────────────────────────────────────────────────────
 static int hook_ptrace(int request, pid_t pid, caddr_t addr, int data) {
     if (ShieldState.antiDebugEnabled && request == 31) return 0;
@@ -149,8 +142,7 @@ static int hook_ptrace(int request, pid_t pid, caddr_t addr, int data) {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Hook: sysctl — strip P_TRACED (0x800) từ proc list
-// ACE dùng KERN_PROC scan tìm debugger attach
+// Hook: sysctl
 // ─────────────────────────────────────────────────────────────────────────────
 static int hook_sysctl(int *name, u_int namelen, void *oldp,
                         size_t *oldlenp, void *newp, size_t newlen) {
@@ -166,7 +158,7 @@ static int hook_sysctl(int *name, u_int namelen, void *oldp,
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Hook: stat / lstat / access / fopen — ẩn JB paths
+// Hook: stat / lstat / access / fopen
 // ─────────────────────────────────────────────────────────────────────────────
 static int hook_stat(const char *path, struct stat *buf) {
     if (ShieldState.jbHideEnabled && path_is_jb(path)) { errno = ENOENT; return -1; }
@@ -186,7 +178,7 @@ static FILE* hook_fopen(const char *path, const char *mode) {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Hook: getaddrinfo — DNS block cho beacon domains
+// Hook: getaddrinfo
 // ─────────────────────────────────────────────────────────────────────────────
 static int hook_getaddrinfo(const char *host, const char *serv,
                              const struct addrinfo *hints, struct addrinfo **res) {
@@ -195,8 +187,7 @@ static int hook_getaddrinfo(const char *host, const char *serv,
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Hook: dyld image list — ẩn injected framework khỏi ACE scan
-// Remap index liên tục, bỏ qua hidden images
+// Hook: dyld image list
 // ─────────────────────────────────────────────────────────────────────────────
 static uint32_t hook_dyld_image_count(void) {
     if (!ShieldState.dyldSpoofEnabled) return orig_dyld_image_count();
@@ -243,8 +234,7 @@ static intptr_t hook_dyld_get_image_vmaddr_slide(uint32_t idx) {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Hook: vm_region_recurse_64 — mask RWX pages
-// ACE dùng vm_region walk tìm injected RWX segment
+// Hook: vm_region_recurse_64
 // ─────────────────────────────────────────────────────────────────────────────
 static kern_return_t hook_vm_region_recurse_64(
     vm_map_t task, mach_vm_address_t *addr, mach_vm_size_t *size,
@@ -255,7 +245,6 @@ static kern_return_t hook_vm_region_recurse_64(
     if (!ShieldState.dyldSpoofEnabled || ret != KERN_SUCCESS || !info) return ret;
 
     vm_region_submap_info_64_t si = (vm_region_submap_info_64_t)info;
-    // Strip write bit từ RWX page — hiện ra là RX (normal code page)
     if ((si->protection & VM_PROT_EXECUTE) && (si->protection & VM_PROT_WRITE)) {
         si->protection     &= ~VM_PROT_WRITE;
         si->max_protection &= ~VM_PROT_WRITE;
@@ -264,52 +253,27 @@ static kern_return_t hook_vm_region_recurse_64(
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// NSURLSession swizzle — xem ShieldNSURLSwizzle.m
-// ─────────────────────────────────────────────────────────────────────────────
-extern void ShieldInstallURLSessionSwizzle(void);
-
-// ─────────────────────────────────────────────────────────────────────────────
 // Install all hooks
 // ─────────────────────────────────────────────────────────────────────────────
+extern void ShieldInstallURLSessionSwizzle(void);
+extern void ShieldPerfInit(void);
+
 static void install_hooks(void) {
     struct rebinding b[] = {
-        // Anti-debug
         {"ptrace",                      hook_ptrace,                      (void**)&orig_ptrace},
-        // Process hide
         {"sysctl",                      hook_sysctl,                      (void**)&orig_sysctl},
-        // JB path hide
         {"stat",                        hook_stat,                        (void**)&orig_stat},
         {"lstat",                       hook_lstat,                       (void**)&orig_lstat},
         {"access",                      hook_access,                      (void**)&orig_access},
         {"fopen",                       hook_fopen,                       (void**)&orig_fopen},
-        // DNS
         {"getaddrinfo",                 hook_getaddrinfo,                 (void**)&orig_getaddrinfo},
-        // Dyld spoof
         {"_dyld_image_count",           hook_dyld_image_count,           (void**)&orig_dyld_image_count},
         {"_dyld_get_image_name",        hook_dyld_get_image_name,        (void**)&orig_dyld_get_image_name},
         {"_dyld_get_image_header",      hook_dyld_get_image_header,      (void**)&orig_dyld_get_image_header},
         {"_dyld_get_image_vmaddr_slide",hook_dyld_get_image_vmaddr_slide,(void**)&orig_dyld_get_image_vmaddr_slide},
-        // vm_region mask
         {"vm_region_recurse_64",        hook_vm_region_recurse_64,       (void**)&orig_vm_region_recurse_64},
     };
     rebind_symbols(b, sizeof(b) / sizeof(b[0]));
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// RAM pressure relief — heap clean mỗi 15 giây
-// ─────────────────────────────────────────────────────────────────────────────
-static void start_ram_relief(void) {
-    dispatch_source_t t = dispatch_source_create(
-        DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
-        dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_BACKGROUND, 0));
-    dispatch_source_set_timer(t,
-        dispatch_time(DISPATCH_TIME_NOW, 15 * NSEC_PER_SEC),
-        15 * NSEC_PER_SEC, 2 * NSEC_PER_SEC);
-    dispatch_source_set_event_handler(t, ^{
-        if (ShieldState.ramCleanEnabled)
-            malloc_zone_pressure_relief(NULL, 0);
-    });
-    dispatch_resume(t);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -318,11 +282,15 @@ static void start_ram_relief(void) {
 __attribute__((constructor))
 static void ShieldInit(void) {
     ShieldStateLoad();
+
+    // Perf init trước — pin P-core, flush heap trước khi ACE load
+    ShieldPerfInit();
+
+    // Hooks
     install_hooks();
     ShieldInstallURLSessionSwizzle();
-    start_ram_relief();
 
-    // Hiện panel sau khi app launch xong (1.5s)
+    // UI panel sau 1.5s
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         ShieldUIShow();
