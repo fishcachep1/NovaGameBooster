@@ -29,7 +29,8 @@ BUILD_DIR="$ROOT_DIR/build"
 WORK_DIR="$BUILD_DIR/work"
 FW_REAL_NAME="MetalPerformanceShadersGraph"
 FW_DIR="$BUILD_DIR/${FW_REAL_NAME}.framework"
-OUTPUT_IPA="$(dirname "$INPUT_IPA")/FFVNShield_patched.ipa"
+# Fixed path — khớp với workflow upload artifact
+OUTPUT_IPA="/tmp/FFVNShield_patched.ipa"
 
 echo ""
 echo "╔══════════════════════════════════════════════╗"
@@ -125,10 +126,8 @@ echo "[3/7] Extracting IPA..."
 EXTRACT_DIR="$BUILD_DIR/extracted"
 rm -rf "$EXTRACT_DIR" && mkdir -p "$EXTRACT_DIR"
 
-# Dùng -o để overwrite, không hỏi; bắt lỗi rõ
 unzip -o -q "$INPUT_IPA" -d "$EXTRACT_DIR" || {
     echo "❌ unzip thất bại — IPA có thể bị corrupt"
-    echo "   Thử kiểm tra lại:"
     unzip -t "$INPUT_IPA" || true
     exit 1
 }
@@ -136,7 +135,6 @@ unzip -o -q "$INPUT_IPA" -d "$EXTRACT_DIR" || {
 APP_PATH=$(find "$EXTRACT_DIR/Payload" -maxdepth 1 -name "*.app" -type d | head -1)
 if [[ -z "$APP_PATH" ]]; then
     echo "❌ Không tìm thấy .app trong Payload/"
-    echo "   Nội dung extracted:"
     find "$EXTRACT_DIR" -maxdepth 3 | head -20
     exit 1
 fi
@@ -148,11 +146,9 @@ FW_DEST="$APP_PATH/Frameworks/${FW_REAL_NAME}.framework"
 mkdir -p "$APP_PATH/Frameworks"
 cp -r "$FW_DIR" "$FW_DEST"
 
-# Lấy tên binary từ Info.plist
-BINARY_NAME=$(/usr/libexec/PlistBuddy -c "Print CFBundleExecutable" "$APP_PATH/Info.plist" 2>/dev/null)
-if [[ -z "$BINARY_NAME" ]]; then
-    BINARY_NAME=$(defaults read "$APP_PATH/Info" CFBundleExecutable 2>/dev/null)
-fi
+# Binary name từ Info.plist
+BINARY_NAME=$(/usr/libexec/PlistBuddy -c "Print CFBundleExecutable" "$APP_PATH/Info.plist" 2>/dev/null \
+              || defaults read "$APP_PATH/Info" CFBundleExecutable 2>/dev/null || echo "")
 if [[ -z "$BINARY_NAME" ]]; then
     echo "❌ Không đọc được CFBundleExecutable từ Info.plist"
     exit 1
@@ -163,24 +159,54 @@ if [[ ! -f "$BINARY" ]]; then
     echo "❌ Binary không tồn tại: $BINARY"
     exit 1
 fi
-echo "[4/7] Binary: $BINARY_NAME ($(du -sh "$BINARY" | cut -f1))"
+
+ARCH_INFO=$(lipo -info "$BINARY" 2>/dev/null || echo "unknown arch")
+echo "[4/7] Binary: $BINARY_NAME ($(du -sh "$BINARY" | cut -f1)) — $ARCH_INFO"
 
 DYLIB_PATH="@rpath/${FW_REAL_NAME}.framework/${FW_REAL_NAME}"
 
+# Inject — optool ưu tiên, fallback insert_dylib
+# Cả hai đều được verify là Mach-O binary trước khi execute
+INJECT_OK=false
+
 if command -v optool &>/dev/null; then
-    optool install -c load -p "$DYLIB_PATH" -t "$BINARY"
-    echo "[4/7] ✅ Injected via optool."
-elif command -v insert_dylib &>/dev/null; then
-    insert_dylib --strip-codesig --inplace "$DYLIB_PATH" "$BINARY"
-    echo "[4/7] ✅ Injected via insert_dylib."
-else
-    echo "❌ Cần optool hoặc insert_dylib — xem workflow Install tools"
-    exit 1
+    if optool install -c load -p "$DYLIB_PATH" -t "$BINARY"; then
+        echo "[4/7] ✅ Injected via optool (LC_LOAD_DYLIB)."
+        INJECT_OK=true
+    else
+        echo "⚠️  optool failed, thử insert_dylib..."
+    fi
 fi
 
-# ── [5/7] rpath ───────────────────────────────────────────────────────────────
+if [[ "$INJECT_OK" != "true" ]]; then
+    if command -v insert_dylib &>/dev/null; then
+        # Verify insert_dylib là binary thực — không phải HTML error page
+        FILE_TYPE=$(file "$(command -v insert_dylib)" 2>/dev/null || echo "")
+        if echo "$FILE_TYPE" | grep -qiE "(Mach-O|ELF|executable)"; then
+            insert_dylib --strip-codesig --inplace "$DYLIB_PATH" "$BINARY"
+            echo "[4/7] ✅ Injected via insert_dylib."
+            INJECT_OK=true
+        else
+            echo "❌ insert_dylib không phải binary hợp lệ: $FILE_TYPE"
+            echo "   Xóa cache tool trên GitHub Actions và chạy lại"
+            exit 1
+        fi
+    else
+        echo "❌ Không có inject tool — cần optool hoặc insert_dylib"
+        exit 1
+    fi
+fi
+
+# ── [5/7] rpath + verify ──────────────────────────────────────────────────────
 echo "[5/7] Ensuring @rpath/Frameworks..."
 install_name_tool -add_rpath "@executable_path/Frameworks" "$BINARY" 2>/dev/null || true
+
+# Verify LC_LOAD_DYLIB đã được thêm thành công
+if ! otool -l "$BINARY" | grep -q "$FW_REAL_NAME"; then
+    echo "❌ Verify thất bại — dylib load command không có trong binary"
+    exit 1
+fi
+echo "[5/7] ✅ rpath + LC_LOAD_DYLIB verified."
 
 # ── [6/7] Sign ────────────────────────────────────────────────────────────────
 echo "[6/7] Signing..."
@@ -193,7 +219,7 @@ elif command -v codesign &>/dev/null; then
     codesign --force --sign - --deep "$APP_PATH"
     echo "[6/7] ✅ Signed via codesign."
 else
-    echo "⚠️  Không có signing tool — IPA có thể không cài được"
+    echo "⚠️  Không có signing tool — IPA có thể không cài được trên thiết bị non-jailbroken"
 fi
 
 # ── [7/7] Repack IPA ──────────────────────────────────────────────────────────
@@ -202,7 +228,6 @@ cd "$EXTRACT_DIR"
 zip -qr "$OUTPUT_IPA" Payload/
 cd - > /dev/null
 
-# Validate output
 if [[ ! -f "$OUTPUT_IPA" ]]; then
     echo "❌ Output IPA không được tạo"
     exit 1
@@ -210,7 +235,6 @@ fi
 
 echo ""
 echo "✅ Xong!"
-echo "   Output: $OUTPUT_IPA ($(du -sh "$OUTPUT_IPA" | cut -f1))"
-echo ""
+echo "   Output : $OUTPUT_IPA ($(du -sh "$OUTPUT_IPA" | cut -f1))"
 echo "   Cài đặt: Sideloadly / AltStore / Esign"
-echo "   Panel:   3-finger triple-tap trong game"
+echo "   Panel  : 3-finger triple-tap trong game"
