@@ -1,22 +1,21 @@
-name: Build FFVN Shield v2
+name: Build FFVN Shield v3
 
 on:
   workflow_dispatch:
     inputs:
       ipa_url:
-        description: "Link IPA (Gofile, Dropbox, GitHub Release, hoặc direct link)"
+        description: "Link IPA DECRYPTED (Gofile, Dropbox, Direct) — KHÔNG dùng IPA từ App Store/iMazing"
         required: true
         type: string
 
 jobs:
   build:
-    runs-on: macos-15          # pin macOS 15 / Xcode 16 — tránh breaking change macos-latest
+    runs-on: macos-15
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      # ── Cache tool binaries — tăng tốc re-run ──────────────────────────────
       - name: Cache built tools
         id: cache-tools
         uses: actions/cache@v4
@@ -32,19 +31,15 @@ jobs:
         run: |
           set -euo pipefail
 
-          # ── ldid (ad-hoc signing) ─────────────────────────────────────────
+          # ldid
           brew install ldid
-          # Dùng if/fi thay vì &&/|| để tránh set -e hiểu exit 1 từ [[ false ]] là lỗi
           if ldid -v 2>&1 | head -1; then
             echo "✅ ldid ok"
           else
             echo "✅ ldid installed"
           fi
 
-          # ── insert_dylib — build từ source ────────────────────────────────
-          # KHÔNG download binary từ GitHub releases:
-          # releases/latest/download trả về HTML 404 → chmod +x file text
-          # → "line 1: Not: command not found" (exit 127)
+          # insert_dylib — build từ source, KHÔNG download binary
           echo "Building insert_dylib from source..."
           git clone --depth 1 https://github.com/Tyilo/insert_dylib /tmp/insert_dylib_src
           cd /tmp/insert_dylib_src
@@ -55,11 +50,10 @@ jobs:
             -o /usr/local/bin/insert_dylib \
             insert_dylib/main.c
           chmod +x /usr/local/bin/insert_dylib
-          echo "✅ insert_dylib built: $(file /usr/local/bin/insert_dylib)"
+          echo "✅ insert_dylib: $(file /usr/local/bin/insert_dylib)"
           cd -
 
-          # ── optool — prebuilt release ──────────────────────────────────────
-          # Dùng if/fi — tránh set -e trap với [[ condition ]] && cmd
+          # optool — prebuilt
           OPTOOL_OK=false
           if curl -fsSL \
               "https://github.com/alexzielenski/optool/releases/download/0.1/optool.zip" \
@@ -75,12 +69,10 @@ jobs:
             fi
           fi
 
-          # Thông báo nếu optool không có — dùng if/fi, không phải && để tránh exit 1
           if [[ "$OPTOOL_OK" != "true" ]]; then
-            echo "⚠️  optool unavailable — insert_dylib sẽ dùng thay (ok)"
+            echo "⚠️  optool unavailable — insert_dylib fallback (ok)"
           fi
 
-      # ── Verify tools ────────────────────────────────────────────────────────
       - name: Verify tools
         run: |
           echo "=== Tool check ==="
@@ -97,15 +89,13 @@ jobs:
           if command -v optool; then
             echo "✅ optool present"
           else
-            echo "⚠️  optool not installed (ok — insert_dylib fallback)"
+            echo "⚠️  optool not installed (ok)"
           fi
-          # Hard fail nếu không có inject tool nào
           if ! command -v insert_dylib && ! command -v optool; then
             echo "❌ FATAL: không có inject tool nào"
             exit 1
           fi
 
-      # ── Resolve & download IPA ──────────────────────────────────────────────
       - name: Resolve & Download IPA
         run: |
           set -euo pipefail
@@ -115,10 +105,8 @@ jobs:
 
           echo "Input URL: $RAW_URL"
 
-          # ── Gofile ─────────────────────────────────────────────────────────
           if echo "$RAW_URL" | grep -q "gofile.io"; then
             echo "Detected: Gofile"
-
             TOKEN=$(curl -s "https://api.gofile.io/accounts" \
               -X POST -H "Content-Type: application/json" \
               | python3 -c "import sys,json; d=json.load(sys.stdin); print(d['data']['token'])" 2>/dev/null || true)
@@ -127,17 +115,13 @@ jobs:
               exit 1
             fi
             echo "Token: ${TOKEN:0:8}..."
-
             if echo "$RAW_URL" | grep -q "/d/"; then
               CONTENT_ID=$(echo "$RAW_URL" | grep -oE '/d/([^/?]+)' | cut -d/ -f3)
             else
               CONTENT_ID=$(echo "$RAW_URL" | grep -oE '/download/web/([^/]+)' | cut -d/ -f4)
             fi
-            echo "Content ID: $CONTENT_ID"
-
             API_RESP=$(curl -s "https://api.gofile.io/contents/${CONTENT_ID}?wt=4fd6sg89d7s6&cache=true" \
               -H "Authorization: Bearer $TOKEN")
-
             DIRECT_URL=$(echo "$API_RESP" | python3 -c "
           import sys, json
           d = json.load(sys.stdin)
@@ -147,13 +131,10 @@ jobs:
                   print(v.get('link', ''))
                   break
           " 2>/dev/null || true)
-
             if [[ -z "$DIRECT_URL" ]]; then
-              echo "❌ Không tìm thấy .ipa trong Gofile content"
-              echo "$API_RESP" | head -c 500
+              echo "❌ Không tìm thấy .ipa trong Gofile"
               exit 1
             fi
-
             HTTP_CODE=$(curl -L "$DIRECT_URL" \
               -H "Cookie: accountToken=$TOKEN" \
               -o "$OUT" --progress-bar \
@@ -161,32 +142,27 @@ jobs:
               --connect-timeout 30 --max-time 900 \
               -w "%{http_code}")
 
-          # ── Dropbox ────────────────────────────────────────────────────────
           elif echo "$RAW_URL" | grep -q "dropbox.com"; then
             echo "Detected: Dropbox"
             DIRECT_URL=$(echo "$RAW_URL" | sed 's/dl=0/dl=1/' | sed 's/www\.dropbox/dl.dropboxusercontent/')
             HTTP_CODE=$(curl -L "$DIRECT_URL" -o "$OUT" --progress-bar \
               --retry 3 --connect-timeout 30 --max-time 900 -w "%{http_code}")
 
-          # ── Direct / GitHub / other ────────────────────────────────────────
           else
             echo "Detected: Direct link"
             HTTP_CODE=$(curl -L "$RAW_URL" -o "$OUT" --progress-bar \
               --retry 3 --connect-timeout 30 --max-time 900 -w "%{http_code}")
           fi
 
-          # ── Validate ───────────────────────────────────────────────────────
           echo "HTTP status : $HTTP_CODE"
           echo "File size   : $(du -sh "$OUT" | cut -f1)"
-          echo "File type   : $(file "$OUT")"
 
           if [[ "$HTTP_CODE" != "200" ]]; then
-            echo "❌ HTTP $HTTP_CODE — download thất bại"
+            echo "❌ HTTP $HTTP_CODE"
             exit 1
           fi
 
           MAGIC=$(xxd -l 4 "$OUT" | awk '{print $2$3}')
-          echo "Magic bytes : $MAGIC"
           if [[ "$MAGIC" != "504b0304" && "$MAGIC" != "504b0506" ]]; then
             echo "❌ Không phải ZIP/IPA hợp lệ (magic: $MAGIC)"
             head -c 200 "$OUT" || true
@@ -194,27 +170,25 @@ jobs:
           fi
 
           if ! unzip -t "$OUT" > /dev/null 2>&1; then
-            echo "❌ IPA bị corrupt — unzip integrity check failed"
+            echo "❌ IPA bị corrupt"
             exit 1
           fi
           if ! unzip -l "$OUT" | grep -q "Payload/"; then
-            echo "❌ Không có Payload/ trong IPA"
+            echo "❌ Không có Payload/"
             exit 1
           fi
 
           echo "✅ IPA hợp lệ — $(du -sh "$OUT" | cut -f1)"
 
-      # ── Build & Patch ───────────────────────────────────────────────────────
       - name: Build & Patch
         run: |
           chmod +x Scripts/build_shield.sh
           ./Scripts/build_shield.sh /tmp/FreeFire_VN.ipa
 
-      # ── Upload artifact ─────────────────────────────────────────────────────
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: FFVNShield_v2_patched
+          name: FFVNShield_v3_patched
           path: /tmp/FFVNShield_patched.ipa
           if-no-files-found: error
           retention-days: 3
