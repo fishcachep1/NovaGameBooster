@@ -10,6 +10,7 @@
 #include <sys/stat.h>
 #include <netdb.h>
 #include <pthread.h>
+#include <malloc/malloc.h>
 #include "fishhook.h"
 #include "ShieldState.h"
 #include "ShieldUI.h"
