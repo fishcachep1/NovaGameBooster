@@ -25,7 +25,7 @@ jobs:
             /usr/local/bin/insert_dylib
             /usr/local/bin/optool
             /usr/local/bin/ldid
-          key: shield-tools-v3-${{ runner.os }}
+          key: shield-tools-v4-${{ runner.os }}
 
       - name: Install tools
         if: steps.cache-tools.outputs.cache-hit != 'true'
@@ -34,12 +34,17 @@ jobs:
 
           # ── ldid (ad-hoc signing) ─────────────────────────────────────────
           brew install ldid
-          echo "✅ ldid: $(ldid -v 2>&1 | head -1 || echo ok)"
+          # Dùng if/fi thay vì &&/|| để tránh set -e hiểu exit 1 từ [[ false ]] là lỗi
+          if ldid -v 2>&1 | head -1; then
+            echo "✅ ldid ok"
+          else
+            echo "✅ ldid installed"
+          fi
 
           # ── insert_dylib — build từ source ────────────────────────────────
-          # QUAN TRỌNG: KHÔNG download binary từ GitHub releases
-          # Lý do: releases/latest/download trả về HTML 404 → file text
-          #        được chmod +x → "line 1: Not: command not found" (exit 127)
+          # KHÔNG download binary từ GitHub releases:
+          # releases/latest/download trả về HTML 404 → chmod +x file text
+          # → "line 1: Not: command not found" (exit 127)
           echo "Building insert_dylib from source..."
           git clone --depth 1 https://github.com/Tyilo/insert_dylib /tmp/insert_dylib_src
           cd /tmp/insert_dylib_src
@@ -51,32 +56,54 @@ jobs:
             insert_dylib/main.c
           chmod +x /usr/local/bin/insert_dylib
           echo "✅ insert_dylib built: $(file /usr/local/bin/insert_dylib)"
+          cd -
 
-          # ── optool — prebuilt release (nhanh hơn build từ source) ─────────
+          # ── optool — prebuilt release ──────────────────────────────────────
+          # Dùng if/fi — tránh set -e trap với [[ condition ]] && cmd
           OPTOOL_OK=false
           if curl -fsSL \
               "https://github.com/alexzielenski/optool/releases/download/0.1/optool.zip" \
-              -o /tmp/optool.zip --max-time 60 2>/dev/null; then
-            unzip -q /tmp/optool.zip -d /tmp/optool_bin 2>/dev/null || true
-            OPTOOL_BIN=$(find /tmp/optool_bin -name "optool" -not -name "*.dSYM" -type f | head -1)
-            if [[ -n "$OPTOOL_BIN" && -x "$OPTOOL_BIN" ]]; then
-              sudo cp "$OPTOOL_BIN" /usr/local/bin/optool
-              sudo chmod +x /usr/local/bin/optool
-              OPTOOL_OK=true
-              echo "✅ optool installed (prebuilt)"
+              -o /tmp/optool.zip --max-time 60; then
+            if unzip -q /tmp/optool.zip -d /tmp/optool_bin 2>/dev/null; then
+              OPTOOL_BIN=$(find /tmp/optool_bin -name "optool" -not -name "*.dSYM" -type f | head -1)
+              if [[ -n "$OPTOOL_BIN" && -x "$OPTOOL_BIN" ]]; then
+                sudo cp "$OPTOOL_BIN" /usr/local/bin/optool
+                sudo chmod +x /usr/local/bin/optool
+                OPTOOL_OK=true
+                echo "✅ optool installed (prebuilt)"
+              fi
             fi
           fi
-          [[ "$OPTOOL_OK" != "true" ]] && echo "⚠️  optool unavailable — insert_dylib sẽ dùng thay"
+
+          # Thông báo nếu optool không có — dùng if/fi, không phải && để tránh exit 1
+          if [[ "$OPTOOL_OK" != "true" ]]; then
+            echo "⚠️  optool unavailable — insert_dylib sẽ dùng thay (ok)"
+          fi
 
       # ── Verify tools ────────────────────────────────────────────────────────
       - name: Verify tools
         run: |
           echo "=== Tool check ==="
-          command -v ldid         && echo "✅ ldid"         || echo "❌ ldid missing"
-          command -v insert_dylib && echo "✅ insert_dylib" || echo "❌ insert_dylib missing"
-          command -v optool       && echo "✅ optool"       || echo "⚠️  optool not installed (ok)"
-          # Phải có insert_dylib
-          command -v insert_dylib || { echo "❌ FATAL: no inject tool"; exit 1; }
+          if command -v ldid; then
+            echo "✅ ldid present"
+          else
+            echo "❌ ldid missing"
+          fi
+          if command -v insert_dylib; then
+            echo "✅ insert_dylib present"
+          else
+            echo "❌ insert_dylib missing"
+          fi
+          if command -v optool; then
+            echo "✅ optool present"
+          else
+            echo "⚠️  optool not installed (ok — insert_dylib fallback)"
+          fi
+          # Hard fail nếu không có inject tool nào
+          if ! command -v insert_dylib && ! command -v optool; then
+            echo "❌ FATAL: không có inject tool nào"
+            exit 1
+          fi
 
       # ── Resolve & download IPA ──────────────────────────────────────────────
       - name: Resolve & Download IPA
@@ -84,6 +111,7 @@ jobs:
           set -euo pipefail
           RAW_URL="${{ github.event.inputs.ipa_url }}"
           OUT="/tmp/FreeFire_VN.ipa"
+          HTTP_CODE="000"
 
           echo "Input URL: $RAW_URL"
 
@@ -93,8 +121,11 @@ jobs:
 
             TOKEN=$(curl -s "https://api.gofile.io/accounts" \
               -X POST -H "Content-Type: application/json" \
-              | python3 -c "import sys,json; d=json.load(sys.stdin); print(d['data']['token'])" 2>/dev/null || echo "")
-            [[ -z "$TOKEN" ]] && { echo "❌ Không lấy được Gofile token"; exit 1; }
+              | python3 -c "import sys,json; d=json.load(sys.stdin); print(d['data']['token'])" 2>/dev/null || true)
+            if [[ -z "$TOKEN" ]]; then
+              echo "❌ Không lấy được Gofile token"
+              exit 1
+            fi
             echo "Token: ${TOKEN:0:8}..."
 
             if echo "$RAW_URL" | grep -q "/d/"; then
@@ -115,13 +146,13 @@ jobs:
               if v.get('name', '').endswith('.ipa'):
                   print(v.get('link', ''))
                   break
-          " 2>/dev/null || echo "")
+          " 2>/dev/null || true)
 
-            [[ -z "$DIRECT_URL" ]] && {
+            if [[ -z "$DIRECT_URL" ]]; then
               echo "❌ Không tìm thấy .ipa trong Gofile content"
               echo "$API_RESP" | head -c 500
               exit 1
-            }
+            fi
 
             HTTP_CODE=$(curl -L "$DIRECT_URL" \
               -H "Cookie: accountToken=$TOKEN" \
@@ -149,18 +180,27 @@ jobs:
           echo "File size   : $(du -sh "$OUT" | cut -f1)"
           echo "File type   : $(file "$OUT")"
 
-          [[ "$HTTP_CODE" != "200" ]] && { echo "❌ HTTP $HTTP_CODE — download thất bại"; exit 1; }
+          if [[ "$HTTP_CODE" != "200" ]]; then
+            echo "❌ HTTP $HTTP_CODE — download thất bại"
+            exit 1
+          fi
 
           MAGIC=$(xxd -l 4 "$OUT" | awk '{print $2$3}')
           echo "Magic bytes : $MAGIC"
-          [[ "$MAGIC" != "504b0304" && "$MAGIC" != "504b0506" ]] && {
+          if [[ "$MAGIC" != "504b0304" && "$MAGIC" != "504b0506" ]]; then
             echo "❌ Không phải ZIP/IPA hợp lệ (magic: $MAGIC)"
             head -c 200 "$OUT" || true
             exit 1
-          }
+          fi
 
-          unzip -t "$OUT" > /dev/null 2>&1 || { echo "❌ IPA bị corrupt"; exit 1; }
-          unzip -l "$OUT" | grep -q "Payload/" || { echo "❌ Không có Payload/ trong IPA"; exit 1; }
+          if ! unzip -t "$OUT" > /dev/null 2>&1; then
+            echo "❌ IPA bị corrupt — unzip integrity check failed"
+            exit 1
+          fi
+          if ! unzip -l "$OUT" | grep -q "Payload/"; then
+            echo "❌ Không có Payload/ trong IPA"
+            exit 1
+          fi
 
           echo "✅ IPA hợp lệ — $(du -sh "$OUT" | cut -f1)"
 
